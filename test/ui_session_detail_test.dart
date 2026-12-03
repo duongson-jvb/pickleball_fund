@@ -2744,7 +2744,20 @@ void main() {
           expect(_shown('Đang chờ vote từ Zalo...'), findsOneWidget);
           await _revealAtBottom(t, _checkbox('Ánh'));
           final before = _rowTops(t);
-          void expectSteady(String when) => expect(_rowTops(t), before, reason: when);
+          // Lời dặn "đừng tắt app" hiện ở đáy app cả khi màn còn mở nên được che bớt dòng
+          // sát đáy; dòng còn thấy thì không xê dịch, không dòng nào chen vào.
+          void expectSteady(String when) {
+            final now = _rowTops(t);
+            expect(now, isNotEmpty, reason: when);
+            for (final MapEntry(:key, :value) in now.entries) {
+              expect(value, before[key], reason: '$when: dòng "$key" xê dịch hoặc mới chen vào');
+            }
+            final lowest = now.values.reduce(math.max);
+            for (final key in before.keys.where((k) => !now.containsKey(k))) {
+              expect(before[key]!, greaterThan(lowest),
+                  reason: '$when: "$key" bị che mà không ở đáy');
+            }
+          }
 
           // Lần hỏi kế tiếp rớt mạng: dòng lỗi thay "Đang chờ vote…".
           zalo.dropPolls = 1;

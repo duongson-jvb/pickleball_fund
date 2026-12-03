@@ -979,8 +979,12 @@ void main() {
       // iOS chọn bàn phím theo cấu hình này: số + signed là bàn phím "số và dấu
       // câu" (có phím Return, có ABC); chỉ decimal là bàn phím số thập phân,
       // không có phím Return.
+      // Bản Flutter mới gửi thêm khoá khác (vd. 'password'): chỉ so các khoá chọn bàn phím.
       var args = t.testTextInput.setClientArgs!;
-      expect(args['inputType'], {'name': 'TextInputType.number', 'signed': true, 'decimal': true});
+      expect(
+          args['inputType'],
+          allOf(containsPair('name', 'TextInputType.number'), containsPair('signed', true),
+              containsPair('decimal', true)));
       expect(args['inputAction'], 'TextInputAction.next');
       await t.testTextInput.receiveAction(TextInputAction.next);
       await t.pumpAndSettle();
