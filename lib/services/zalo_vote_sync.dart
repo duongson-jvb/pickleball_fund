@@ -965,22 +965,33 @@ class ZaloVoteSync {
     await store.repo.updateSettings({'zaloChats': chats});
   }
 
-  /// Gán thủ công một vote đang chờ cho người chơi, và nhớ Zalo id.
-  static Future<void> resolvePending(
+  /// Gán thủ công một vote đang chờ cho người chơi, và nhớ Zalo id. Trả về
+  /// false khi buổi đã bị xoá (ở máy khác): không có gì được gán.
+  ///
+  /// Kết quả trả về chờ cả lệnh nhớ Zalo id (ghi thẳng: mạng yếu / mất mạng thì
+  /// chờ máy chủ xác nhận mãi). [onAssigned] nhận ngay kết quả của riêng lần
+  /// gán vào buổi (false = buổi đã bị xoá), lúc lần gán vừa xong: màn hình báo
+  /// "đã gán trên máy" hay "buổi đã bị xoá" lúc đó, không đợi lệnh nhớ Zalo id.
+  static Future<bool> resolvePending(
     TeamStore store,
     Session session,
     ZaloPendingVote p,
     Player player, {
     bool? voteOverride,
+    void Function(bool assigned)? onAssigned,
   }) async {
     final vote = voteOverride ?? p.vote ?? true;
-    if (p.zaloId.isNotEmpty) {
-      await store.repo.updatePlayer(player.id, {'zaloId': p.zaloId, 'zaloName': p.name});
-    }
+    // Nhớ Zalo id và gán vote gửi cùng lúc: chờ máy chủ nhận lệnh nhớ id rồi
+    // mới gán thì lúc mất mạng vote chưa vào cả bộ nhớ máy (tắt app là mất),
+    // tin vẫn nằm ở mục chờ gán.
+    final remember = p.zaloId.isEmpty
+        ? null
+        : store.repo.updatePlayer(player.id, {'zaloId': p.zaloId, 'zaloName': p.name});
     // Áp lên bản MỚI NHẤT ở máy chủ, theo trạng thái của buổi lúc đó (có thể
     // vừa chốt / mở lại trong lúc quản lý đang chọn người): sửa bản đang cầm
-    // thì ghi đè vote webhook vừa ghi, hoặc mở lại buổi vừa chốt.
-    await store.repo.editSessionFresh(session.id, (fresh) {
+    // thì ghi đè vote webhook vừa ghi, hoặc mở lại buổi vừa chốt. Qua
+    // TeamStore để màn đang mở thấy ngay lần gán trong lúc chờ lưu.
+    final assign = store.editSession(session.id, (fresh) {
       final left = fresh.zaloPending
           .where((e) => !(e.zaloId == p.zaloId && e.name == p.name))
           .toList();
@@ -1001,16 +1012,39 @@ class ZaloVoteSync {
       // tiền), chỉ đổi vote thì gán xong như không có gì xảy ra.
       return fresh.withAdminAnswer(player.id, vote, p.date).copyWith(zaloPending: left);
     });
+    // Báo ngay kết quả của lần gán, không chờ lệnh nhớ Zalo id. Lỗi của lần
+    // gán tới người gọi qua kết quả bên dưới, không báo hai lần.
+    if (onAssigned != null) assign.then(onAssigned).ignore();
+    // Chờ máy chủ nhận cả hai; lệnh nào hỏng thì báo ngay lỗi đó (mất mạng thì
+    // lệnh nhớ id chờ mãi, không được giữ lại lỗi của lần gán).
+    final done = await Future.wait<Object?>([assign, ?remember], eagerError: true);
+    return done.first == true;
   }
 
-  static Future<void> dismissPending(
-      TeamStore store, Session session, ZaloPendingVote p) {
-    final remaining = session.zaloPending
-        .where((e) => !(e.zaloId == p.zaloId && e.name == p.name))
-        .map((e) => e.toMap())
-        .toList();
-    return store.repo.updateSessionFields(session.id, {'zaloPending': remaining});
-  }
+  static bool _samePending(ZaloPendingVote a, ZaloPendingVote b) =>
+      a.zaloId == b.zaloId && a.name == b.name;
+
+  /// Bỏ một tin chờ (tin rác, tin trùng). Đi qua hàng đợi lưu như mọi lần sửa
+  /// buổi, sửa trên bản mới nhất: ghi thẳng cả danh sách tin chờ thì một lần
+  /// gán còn xếp hàng (mạng yếu) ghi lại danh sách cũ, tin vừa bỏ quay lại.
+  /// Không tính lại tiền: buổi đã chốt mà tính lại là theo quỹ chung hiện tại.
+  static Future<bool> dismissPending(TeamStore store, Session session, ZaloPendingVote p) =>
+      store.editSession(session.id, (l) {
+        final left = [
+          for (final e in l.zaloPending)
+            if (!_samePending(e, p)) e,
+        ];
+        return left.length == l.zaloPending.length ? null : l.copyWith(zaloPending: left);
+      }, settle: false);
+
+  /// Hoàn tác [dismissPending]: đưa tin về chỗ cũ ([index]) nếu chưa có lại.
+  static Future<bool> restorePending(
+          TeamStore store, String sessionId, ZaloPendingVote p, int index) =>
+      store.editSession(sessionId, (l) {
+        if (l.zaloPending.any((e) => _samePending(e, p))) return null;
+        return l.copyWith(
+            zaloPending: [...l.zaloPending]..insert(index.clamp(0, l.zaloPending.length), p));
+      }, settle: false);
 }
 
 /// Kết quả đọc một tin nhắn vote từ Zalo.

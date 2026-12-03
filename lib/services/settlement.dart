@@ -89,6 +89,77 @@ class Settlement {
     );
   }
 
+  /// Buổi ĐÃ CHỐT [session] có khớp với sổ quỹ không ([rows]: các dòng sổ quỹ,
+  /// dòng không thuộc buổi này thì bỏ qua).
+  ///
+  /// Hai máy quản trị cùng lưu một buổi mà lệnh của một máy tới máy chủ muộn
+  /// (sóng yếu ở sân) thì buổi có thể lệch: nước ghi vào buổi máy kia vừa chốt
+  /// mà không ai bị trừ tiền, Tổng kết khác số đã trừ vào số dư, người không còn
+  /// trong danh sách vẫn bị trừ tiền sân. Lệnh ghi lúc mất mạng không kèm điều
+  /// kiện về nội dung được, nên phải kiểm sau khi lệnh đã tới.
+  ///
+  /// Khớp khi cả hai điều sau đúng:
+  /// - Tính lại buổi với ĐÚNG số quỹ chung buổi đã dùng ra đúng tiền đã lưu
+  ///   (quỹ chung đã dùng, tiền sân và tiền nước từng người; mục 0đ coi như
+  ///   không có). Số quỹ chung dùng là số quỹ có, cắt trong khoảng 0 tới phần
+  ///   của nhóm, nên tính lại với chính số đó ra đúng số cũ khi danh sách,
+  ///   người đính kèm, khách, tiền sân, nước, giá nước không đổi, dù quỹ chung
+  ///   hôm nay đã khác. Không so số người, tiền mỗi đầu người, tiền khách: buổi
+  ///   lưu từ bản app cũ có thể không có.
+  /// - Sổ quỹ trừ đúng các số đó: tiền sân, tiền nước từng người, quỹ chung chi
+  ///   đúng số đã dùng; các dòng trùng thì cộng lại (bản app cũ ghi dòng mã ngẫu
+  ///   nhiên, khớp số là khớp); dòng nào khác nữa thì là lệch.
+  static bool closedSessionMatches({
+    required Session session,
+    required Iterable<LedgerEntry> rows,
+  }) {
+    final stored = session.settlement;
+    final again = computeSession(
+        session: session.pruneCompanionDrinks(), commonFundAvailable: stored.commonUsed);
+    if (again.commonUsed != stored.commonUsed ||
+        !_sameAmounts(again.courtPerPlayer, stored.courtPerPlayer) ||
+        !_sameAmounts(again.drinkPerPlayer, stored.drinkPerPlayer)) {
+      return false;
+    }
+    final court = <String, int>{};
+    final drink = <String, int>{};
+    var common = 0;
+    for (final e in rows) {
+      if (e.refId != session.id) continue;
+      final pid = e.playerId;
+      if (e.type == LedgerType.commonOut && pid == null) {
+        common -= e.amount;
+      } else if (e.type == LedgerType.court && pid != null) {
+        court[pid] = (court[pid] ?? 0) - e.amount;
+      } else if (e.type == LedgerType.drink && pid != null) {
+        drink[pid] = (drink[pid] ?? 0) - e.amount;
+      } else {
+        return false;
+      }
+    }
+    return common == stored.commonUsed &&
+        _sameAmounts(court, stored.courtPerPlayer) &&
+        _sameAmounts(drink, stored.drinkPerPlayer);
+  }
+
+  /// Hai bảng tiền theo người bằng nhau, mục 0đ coi như không có.
+  static bool _sameAmounts(Map<String, int> a, Map<String, int> b) {
+    bool within(Map<String, int> x, Map<String, int> y) =>
+        x.entries.every((e) => e.value == 0 || y[e.key] == e.value);
+    return within(a, b) && within(b, a);
+  }
+
+  /// Id người chơi buổi [session] còn nhắc tới: danh sách chơi, vote, mốc vote,
+  /// người đính kèm, nước (nước của người đính kèm là của người vote) - cùng
+  /// những chỗ [Session.withoutPlayer] gỡ khi xoá người chơi.
+  static Set<String> playersMentioned(Session session) => {
+        ...session.playerIds,
+        ...session.votes.keys,
+        ...session.voteTimes.keys,
+        ...session.companions.keys,
+        for (final pid in session.drinks.keys) Session.hostOf(pid),
+      };
+
   /// Tiền của một buổi để hiển thị.
   ///
   /// Đã chốt: đúng số đã trừ vào quỹ (lưu trong buổi). Đang vote: số dự kiến,

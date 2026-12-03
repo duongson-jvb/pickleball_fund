@@ -113,8 +113,12 @@ void main() {
   });
 
   group('chia tin về đúng buổi', () {
-    final b1 = _s(id: 's1', code: 1, date: DateTime(2026, 11, 2, 18));
-    final b2 = _s(id: 's2', code: 2, date: DateTime(2026, 11, 5, 18));
+    // Ngày tính theo hôm nay: buổi phải còn hạn vote (unknownCodeText chỉ liệt
+    // kê buổi còn hạn). Ngày cố định thì sau ngày đó test tự hỏng - và CI chặn
+    // deploy web vì chạy flutter test trước.
+    final now = DateTime.now();
+    final b1 = _s(id: 's1', code: 1, date: now.add(const Duration(days: 2)));
+    final b2 = _s(id: 's2', code: 2, date: now.add(const Duration(days: 5)));
     final open = [b1, b2];
 
     test('có mã → buổi mang mã đó', () {

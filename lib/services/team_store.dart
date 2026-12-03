@@ -25,35 +25,43 @@ class TeamStore extends ChangeNotifier {
         settings = v;
         _loaded.add('settings');
         notifyListeners();
+        if (_moneyMarks == null) _watchClosedSessions();
       }, onError: _onError),
       repo.watchPlayers().listen((v) {
         players = v;
         _loaded.add('players');
         notifyListeners();
+        if (_moneyMarks == null) _watchClosedSessions();
       }, onError: _onError),
       repo.watchLedger().listen((v) {
         ledger = v;
         _loaded.add('ledger');
         notifyListeners();
+        _watchClosedSessions();
       }, onError: _onError),
       repo.watchDrinkTypes().listen((v) {
         drinkTypes = v;
         _loaded.add('drinks');
         notifyListeners();
         _backfillDrinkCodes();
+        if (_moneyMarks == null) _watchClosedSessions();
       }, onError: _onError),
       repo.watchSessions().listen((v) {
         sessions = v;
+        // Lần sửa đã vào bộ nhớ máy thì bản vừa về đã có nó: thôi áp thêm.
+        _dropSentEdits();
         _loaded.add('sessions');
         notifyListeners();
         _processInbox();
         _autoCloseExpiredVotes();
         _backfillSessionCodes();
+        _watchClosedSessions();
       }, onError: _onError),
       repo.watchExpenses().listen((v) {
         expenses = v;
         _loaded.add('expenses');
         notifyListeners();
+        if (_moneyMarks == null) _watchClosedSessions();
       }, onError: _onError),
       // Hộp thư Zalo do webhook (Cloudflare Worker) ghi vào: xử lý ngay khi có.
       repo.watchZaloInbox().listen((docs) {
@@ -64,9 +72,16 @@ class TeamStore extends ChangeNotifier {
           _processInbox();
         }
       }, onError: (_) {}),
+      // Lần xoá người chơi trên máy này xong: buổi để chờ nó giờ mới kiểm tiền.
+      repo.playerDeletesDone.listen((_) => _watchClosedSessions()),
     ];
     // Hạn vote trôi qua mà dữ liệu không đổi → kiểm tra định kỳ để tự chốt.
-    _deadlineTimer = Timer.periodic(const Duration(minutes: 1), (_) => _autoCloseExpiredVotes());
+    // Cũng kiểm lại tiền buổi đã chốt chưa kiểm được lúc mất mạng: có mạng lại
+    // mà dữ liệu không đổi thì Firestore không báo gì.
+    _deadlineTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _autoCloseExpiredVotes();
+      _watchClosedSessions();
+    });
   }
 
   List<QueryDocumentSnapshot<Map<String, dynamic>>> _pendingInbox = [];
@@ -99,8 +114,16 @@ class TeamStore extends ChangeNotifier {
         // cùng phép tính với số dự kiến đã hiện trong lúc vote). Chốt trên bản
         // MỚI NHẤT ở máy chủ: chốt từ bản chụp thì người vừa vote "đi" ngay
         // trước lúc chốt không có tên. Máy khác đã chốt rồi thì thôi.
+        // Kiểm lại hạn vote trên bản mới nhất: lần gia hạn vừa lưu (ở máy này,
+        // còn xếp hàng trước, hay ở máy khác) thì không chốt. Chỉ đọc được bản
+        // trong máy (mất mạng) thì chưa chốt: danh sách vote có thể thiếu vote
+        // Zalo vừa về máy chủ, chốt lúc đó là cắt mất người đã được bot báo đi.
         final closed = await repo.editSessionFresh(
-            s.id, (fresh) => fresh.status == SessionStatus.voting ? fresh.asClosed() : null);
+            s.id,
+            (fresh) => fresh.status == SessionStatus.voting && fresh.voteExpired
+                ? fresh.asClosed()
+                : null,
+            serverOnly: true);
         if (closed == null) continue;
         lastZaloInboxSummary = 'Đã tự chốt "${s.title.isEmpty ? 'buổi chơi' : s.title}" khi hết hạn vote';
         notifyListeners();
@@ -123,10 +146,166 @@ class TeamStore extends ChangeNotifier {
         // Thử lại ở lần kiểm tra sau.
       } finally {
         _closing.remove(s.id);
+        // Bản vừa chốt về máy trong lúc đang chốt thì chưa được kiểm tiền.
+        _watchClosedSessions();
       }
     }
   }
   String? lastZaloInboxSummary;
+
+  // ------------------------------------- buổi đã chốt lệch tiền: tính lại
+  /// Dấu tiền ([_moneyMark]) của từng buổi đã chốt ở lần kiểm gần nhất; null =
+  /// chưa đọc xong lần đầu.
+  Map<String, String>? _moneyMarks;
+  final Set<String> _repairing = {};
+  final Map<String, int> _repairs = {};
+
+  /// Buổi mà lần sửa gần nhất hỏng (máy chủ từ chối, lỗi mạng).
+  final Set<String> _repairFailed = {};
+
+  /// Buổi đã chốt từng nhắc tới người chơi máy này đang xoá: để chính lần xoá gỡ
+  /// họ ra và tính lại, lần xoá xong mới kiểm.
+  final Set<String> _heldForDelete = {};
+
+  /// Số lần sửa liền nhau tối đa của máy này cho một buổi mà buổi không khớp lại.
+  static const _maxRepairs = 3;
+
+  /// Buổi đã chốt vừa đổi về tiền (danh sách, nước, tiền đã lưu...) hay đổi
+  /// dòng sổ quỹ mà hai bên không khớp nhau, hoặc còn nhắc tới người chơi đã bị
+  /// xoá → nhờ [TeamRepository.repairClosedSession] kiểm lại trên máy chủ và
+  /// tính lại. Chỉ máy quản trị (người thường không ghi được).
+  ///
+  /// Hai máy quản trị cùng lưu một buổi, lệnh của một máy tới máy chủ muộn
+  /// (sóng yếu ở sân) thì buổi lệch mà không ai hay: nước không bị trừ tiền,
+  /// Tổng kết khác số dư, người không có tên vẫn bị trừ tiền sân.
+  ///
+  /// Lần đọc đầu chỉ làm mốc: buổi cũ (bản app cũ ghi) không bị tính lại ngầm,
+  /// chỉ buổi đổi trong lúc app chạy mới được kiểm. Máy mở app thường đọc bản
+  /// trong máy trước, bản mới trên máy chủ về sau là một lần đổi, nên lệnh muộn
+  /// tới lúc không ai mở app vẫn được kiểm ở lần mở sau.
+  ///
+  /// Buổi còn lần sửa chưa lưu xong trên máy này, đang tự chốt, đang được sửa
+  /// hay nhắc tới người chơi máy này đang xoá (tới khi lần xoá xong) thì chưa
+  /// kiểm (chưa coi là đã kiểm): lệnh của máy kia tới đúng lúc đó vẫn được kiểm
+  /// khi xong. Sổ quỹ và buổi về máy không cùng lúc nên có lúc lệch chốc lát:
+  /// lần kiểm trên máy chủ thấy khớp thì không ghi gì, chỉ tốn vài lần đọc (không
+  /// xếp hàng, lần bấm của người dùng không phải chờ). Chưa kiểm được trên máy
+  /// chủ (mất mạng...) thì kiểm lại ở lần cập nhật sau hay ở lượt kiểm mỗi phút.
+  ///
+  /// Sửa rồi mà buổi vẫn không khớp lại (máy chủ từ chối...) thì mỗi buổi chỉ
+  /// sửa liền tối đa [_maxRepairs] lần, không sửa mãi. Buổi khớp lại thì đếm lại
+  /// từ đầu, kể cả khi máy chỉ thấy khớp lúc còn đang lưu lần bấm của chính máy
+  /// này: một tối hai máy cùng ghi nước có thể lệch nhiều lần, lần nào cũng phải
+  /// được sửa.
+  void _watchClosedSessions() {
+    if (_disposed || !isReady) return;
+    final rowsOf = <String, List<LedgerEntry>>{};
+    for (final e in ledger) {
+      final ref = e.refId;
+      if (ref != null) (rowsOf[ref] ??= []).add(e);
+    }
+    final marks = <String, String>{
+      for (final s in sessions)
+        if (s.status == SessionStatus.closed) s.id: _moneyMark(s, rowsOf[s.id] ?? const []),
+    };
+    final checked = _moneyMarks;
+    if (checked == null || !isAdmin) {
+      _moneyMarks = marks;
+      return;
+    }
+    checked.removeWhere((id, _) => !marks.containsKey(id));
+    if (!repo.isDeletingAnyPlayer) _heldForDelete.clear();
+    final known = {for (final p in players) p.id};
+    for (final s in sessions) {
+      final mark = marks[s.id];
+      if (mark == null) continue;
+      final mentioned = Settlement.playersMentioned(s);
+      // Buổi nhắc tới người máy này đang xoá: dòng sổ quỹ của họ đã xoá, bước gỡ
+      // họ khỏi buổi còn xếp hàng. Để yên tới khi lần xoá xong, kể cả lúc bước đó
+      // đã ghi (buổi và sổ quỹ về máy không cùng lúc): kiểm lúc này chỉ đọc thừa,
+      // làm chậm chính lần xoá.
+      if (mentioned.any(repo.isDeletingPlayer)) _heldForDelete.add(s.id);
+      if (checked[s.id] == mark) continue;
+      if (_closing.contains(s.id) || _repairing.contains(s.id) || _heldForDelete.contains(s.id)) {
+        continue;
+      }
+      bool matches() =>
+          mentioned.every(known.contains) &&
+          Settlement.closedSessionMatches(session: s, rows: rowsOf[s.id] ?? const []);
+      if (_pendingEdits.containsKey(s.id) || _unsavedEdits.containsKey(s.id)) {
+        // Chỉ đang bận vì lần sửa của chính máy này: chưa kiểm (xong mới kiểm),
+        // nhưng buổi đã khớp thì vẫn đếm lại số lần sửa từ đầu. Người ở sân bấm
+        // tiếp trước khi lần sửa ngầm xong thì máy chỉ thấy buổi khớp lúc đang
+        // bận: không đếm lại thì sau 3 lần lệch là thôi sửa, chai nước ghi ở lần
+        // lệch cuối tối đó không bị trừ tiền. Mỗi lần đếm lại cần một lần bấm thật.
+        if (!_repairFailed.contains(s.id) && matches()) _repairs.remove(s.id);
+        continue;
+      }
+      checked[s.id] = mark;
+      if (matches()) {
+        // Trừ khi lần sửa gần nhất hỏng: lệnh bị máy chủ từ chối vẫn trông khớp
+        // trong máy tới lúc bị trả lại, đếm lại từ đầu lúc đó là sửa mãi.
+        if (!_repairFailed.contains(s.id)) _repairs.remove(s.id);
+        continue;
+      }
+      unawaited(_repair(s.id, mark));
+    }
+  }
+
+  /// Nhờ máy chủ kiểm lại và sửa buổi [id] ([mark]: dấu tiền lúc thấy lệch).
+  Future<void> _repair(String id, String mark) async {
+    if ((_repairs[id] ?? 0) >= _maxRepairs) return;
+    _repairing.add(id);
+    var retry = false;
+    try {
+      switch (await repo.repairClosedSession(id)) {
+        case RepairResult.wrote:
+          _repairs[id] = (_repairs[id] ?? 0) + 1;
+          _repairFailed.remove(id);
+        case RepairResult.consistent:
+          // Trên máy chủ đã khớp (lệch chốc lát, hay máy khác vừa sửa): không
+          // tính là một lần sửa.
+          _repairFailed.remove(id);
+        case RepairResult.skipped:
+          retry = true;
+      }
+    } catch (_) {
+      // Mạng hỏng, máy chủ từ chối...: lần đổi sau của buổi sẽ kiểm lại.
+      _repairs[id] = (_repairs[id] ?? 0) + 1;
+      _repairFailed.add(id);
+    } finally {
+      _repairing.remove(id);
+      // Bản về máy trong lúc đang sửa chưa được kiểm.
+      _watchClosedSessions();
+      // Chưa kiểm được (chỉ đọc được bản trong máy...): bỏ dấu đã kiểm để lần
+      // cập nhật sau, hay lượt kiểm mỗi phút, kiểm lại. Không kiểm lại ngay: mất
+      // mạng thì kiểm mãi không xong.
+      if (retry && _moneyMarks?[id] == mark) _moneyMarks?.remove(id);
+    }
+  }
+
+  /// Những gì quyết định tiền của buổi đã chốt [s] (danh sách, người đính kèm,
+  /// khách, tiền sân, nước, giá nước, người được nhắc tới, tiền đã lưu) cùng các
+  /// dòng sổ quỹ của nó [rows] (mã, loại, người, số tiền; không tính ngày, ghi
+  /// chú), gộp thành một chuỗi: khác chuỗi lần trước là buổi vừa đổi về tiền.
+  static String _moneyMark(Session s, List<LedgerEntry> rows) {
+    String sorted(Map<String, Object?> m) =>
+        [for (final k in m.keys.toList()..sort()) '$k=${m[k]}'].join(',');
+    final st = s.settlement;
+    return [
+      s.playerIds.join(','),
+      sorted(s.companions),
+      '${s.guestCount}/${s.courtFee}',
+      sorted({for (final e in s.drinks.entries) e.key: '(${sorted(e.value)})'}),
+      sorted(s.drinkPrices),
+      (Settlement.playersMentioned(s).toList()..sort()).join(','),
+      '${st.participants}/${st.perHead}/${st.guestCash}/${st.commonUsed}',
+      sorted(st.courtPerPlayer),
+      sorted(st.drinkPerPlayer),
+      ([for (final e in rows) '${e.id}:${e.type.key}:${e.playerId}:${e.amount}']..sort())
+          .join(','),
+    ].join('|');
+  }
 
   /// Biến các tin trong zaloInbox thành vote rồi xoá khỏi hộp thư.
   Future<void> _processInbox() async {
@@ -234,10 +413,19 @@ class TeamStore extends ChangeNotifier {
   int balanceOf(String playerId) => balances[playerId] ?? 0;
 
   /// Số dư của một người SAU buổi [s] (xem [Settlement.balanceAfter]).
-  int balanceAfter(Session s, String playerId) => s.status == SessionStatus.closed
-      ? balanceOf(playerId)
-      : Settlement.balanceAfter(
-          session: s, playerId: playerId, sessions: sessions, ledger: ledger);
+  int balanceAfter(Session s, String playerId) {
+    if (_isUnsavedClosedView(s)) {
+      final st = settlementOf(s);
+      final others = ledger
+          .where((e) => e.playerId == playerId && e.refId != s.id)
+          .fold(0, (a, e) => a + e.amount);
+      return others - (st.courtPerPlayer[playerId] ?? 0) - (st.drinkPerPlayer[playerId] ?? 0);
+    }
+    return s.status == SessionStatus.closed
+        ? balanceOf(playerId)
+        : Settlement.balanceAfter(
+            session: s, playerId: playerId, sessions: sessions, ledger: ledger);
+  }
 
   /// Số dư quỹ chung.
   int get commonFund =>
@@ -252,10 +440,21 @@ class TeamStore extends ChangeNotifier {
   int commonFundFor(Session s) =>
       Settlement.commonFundFor(session: s, sessions: sessions, ledger: ledger);
 
+  /// [s] là bản [sessionView] của một buổi ĐÃ CHỐT còn lần sửa chưa ghi xong:
+  /// tiền lưu trong buổi và sổ quỹ là của trước lần sửa, phải tính lại (cùng
+  /// phép tính với lúc lưu), không thì màn hình / tin gửi nhóm lẫn danh sách
+  /// mới với tiền cũ.
+  bool _isUnsavedClosedView(Session s) =>
+      s.status == SessionStatus.closed &&
+      (_pendingEdits[s.id]?.any((e) => e.settles) ?? false) &&
+      !identical(sessions.where((x) => x.id == s.id).firstOrNull, s);
+
   /// Tiền của một buổi để hiển thị: đã chốt thì đúng số đã trừ vào quỹ, đang
   /// vote thì số dự kiến theo danh sách hiện tại ([Settlement.estimate]).
-  SessionSettlement settlementOf(Session s) =>
-      Settlement.estimate(session: s, sessions: sessions, ledger: ledger);
+  SessionSettlement settlementOf(Session s) => _isUnsavedClosedView(s)
+      ? Settlement.computeSession(
+          session: s.pruneCompanionDrinks(), commonFundAvailable: commonFundExcluding(s.id))
+      : Settlement.estimate(session: s, sessions: sessions, ledger: ledger);
 
   /// Tổng quỹ cá nhân của mọi người.
   int get totalPlayerBalance =>
@@ -330,6 +529,105 @@ class TeamStore extends ChangeNotifier {
     }
   }
 
+  // ------------------------------------------------- sửa buổi: hiện ngay
+  final Map<String, List<_PendingEdit>> _pendingEdits = {};
+  final Map<String, int> _unsavedEdits = {};
+  bool _disposed = false;
+
+  /// Buổi [id] như đang hiện trên màn: bản trong Firestore cộng các lần sửa
+  /// bấm rồi mà chưa ghi vào bộ nhớ máy (lưu phải đọc máy chủ vài lượt, mạng
+  /// yếu mất vài giây). Giữ ở đây chứ không ở từng màn: rời màn rồi mở lại
+  /// trong lúc đang lưu vẫn thấy đúng những gì vừa bấm, không tưởng mất mà
+  /// nhập lại thành hai lần. Tính lại mỗi lần đọc nên vote từ máy khác vẫn
+  /// hiện ngay, không bị một bản chụp cũ che mất.
+  Session? sessionView(String id) {
+    final live = sessions.where((s) => s.id == id).firstOrNull;
+    final edits = _pendingEdits[id];
+    if (live == null || edits == null) return live;
+    var view = live;
+    for (final e in edits) {
+      view = e.update(view) ?? view;
+    }
+    return view;
+  }
+
+  /// Còn lần sửa buổi [id] chưa được máy chủ xác nhận (mất mạng thì tới khi có
+  /// mạng lại; lần sửa đã nằm trong bộ nhớ máy, không mất).
+  bool isSavingSession(String id) => _unsavedEdits.containsKey(id);
+
+  /// Còn lần sửa buổi [id] chưa gửi đi (chưa vào bộ nhớ máy): mạng yếu, hàng
+  /// đợi còn đọc dữ liệu. Tắt app lúc này là mất lần sửa đó, nên chưa được báo
+  /// "đã lưu trên máy".
+  bool hasUnsentEdits(String id) => _pendingEdits[id]?.any((e) => !e.sent) ?? false;
+
+  /// Xong khi mọi lần sửa buổi [id] đang có đã gửi đi (đã vào bộ nhớ máy) hoặc
+  /// đã bị bỏ (lỗi, buổi không còn).
+  Future<void> editsSent(String id) {
+    if (!hasUnsentEdits(id)) return Future<void>.value();
+    return (_sentWaiters[id] ??= Completer<void>()).future;
+  }
+
+  final Map<String, Completer<void>> _sentWaiters = {};
+
+  void _wakeSentWaiters() {
+    _sentWaiters.removeWhere((id, waiter) {
+      if (hasUnsentEdits(id)) return false;
+      waiter.complete();
+      return true;
+    });
+  }
+
+  /// Sửa buổi [id]: hiện ngay ở [sessionView], còn lưu thì áp [update] lên
+  /// bản MỚI NHẤT ở máy chủ, lần lượt theo thứ tự bấm
+  /// ([TeamRepository.editSessionFresh]). Không phụ thuộc màn hình: rời màn
+  /// thì lần sửa vẫn lưu tiếp.
+  ///
+  /// Xong khi máy chủ xác nhận: true = đã lưu; false = buổi không còn hoặc
+  /// [update] trả null. Lưu hỏng thì ném lỗi (vd. [SessionChangedElsewhere])
+  /// và chỉ bỏ đúng lần sửa đó khỏi màn, các lần khác đang chờ vẫn hiện.
+  ///
+  /// [settle] = false cho lần sửa không đụng tới tiền (tin Zalo chờ gán): không
+  /// tính lại tiền buổi ([TeamRepository.editSessionFieldsFresh]).
+  Future<bool> editSession(String id, Session? Function(Session latest) update,
+      {bool keepRemoteVotes = true, bool settle = true}) async {
+    final edit = _PendingEdit(update, settles: settle);
+    (_pendingEdits[id] ??= []).add(edit);
+    _unsavedEdits[id] = (_unsavedEdits[id] ?? 0) + 1;
+    notifyListeners();
+    void sent() {
+      edit.sent = true;
+      _wakeSentWaiters();
+    }
+
+    try {
+      final out = settle
+          ? await repo.editSessionFresh(id, update, keepRemoteVotes: keepRemoteVotes, onSent: sent)
+          : await repo.editSessionFieldsFresh(id, update, onSent: sent);
+      return out != null;
+    } finally {
+      final edits = _pendingEdits[id];
+      if (edits != null && edits.remove(edit) && edits.isEmpty) _pendingEdits.remove(id);
+      _wakeSentWaiters();
+      final left = (_unsavedEdits[id] ?? 1) - 1;
+      if (left > 0) {
+        _unsavedEdits[id] = left;
+      } else {
+        _unsavedEdits.remove(id);
+      }
+      if (!_disposed) notifyListeners();
+      // Lệnh của máy khác tới trong lúc lần sửa này chờ máy chủ: giờ mới kiểm
+      // buổi (lần sửa này có thể đã tính trên bản cũ).
+      _watchClosedSessions();
+    }
+  }
+
+  void _dropSentEdits() {
+    _pendingEdits.removeWhere((_, edits) {
+      edits.removeWhere((e) => e.sent);
+      return edits.isEmpty;
+    });
+  }
+
   /// Giá nước mặc định cho một ngày (theo lần sửa gần nhất trước ngày đó).
   Map<String, int> defaultDrinkPrices(DateTime day) => {
         for (final d in drinkTypes.where((d) => d.active))
@@ -338,12 +636,26 @@ class TeamStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     _deadlineTimer?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
     super.dispose();
   }
+}
+
+/// Một lần sửa buổi đang chờ lưu (xem [TeamStore.editSession]).
+class _PendingEdit {
+  _PendingEdit(this.update, {this.settles = true});
+  final Session? Function(Session latest) update;
+
+  /// Lần sửa có tính lại tiền không (bỏ qua tin Zalo thì không).
+  final bool settles;
+
+  /// Đã gửi lệnh ghi: lần cập nhật buổi kế tiếp từ Firestore đã có nó.
+  bool sent = false;
 }
 
 /// Cung cấp [TeamStore] cho cây widget.
