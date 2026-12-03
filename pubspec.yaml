@@ -46,6 +46,7 @@ dependencies:
   firebase_auth: ^6.7.0
 
 dev_dependencies:
+  fake_cloud_firestore: ^4.4.0
   flutter_test:
     sdk: flutter
 

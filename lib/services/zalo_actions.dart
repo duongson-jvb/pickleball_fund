@@ -37,7 +37,9 @@ class ZaloActions {
     final s = store.settings;
     final base = ZaloBotService.normalizeWorkerUrl(s.zaloWebhookUrl, store.repo.teamId);
     final uri = Uri.parse(base).replace(queryParameters: {'action': action, ...params});
-    final res = await http.post(uri, headers: {'X-Bot-Api-Secret-Token': s.zaloWebhookSecret});
+    final res = await http
+        .post(uri, headers: {'X-Bot-Api-Secret-Token': s.zaloWebhookSecret})
+        .timeout(const Duration(seconds: 20));
     if (res.statusCode != 200) {
       throw Exception('Webhook trả ${res.statusCode}: ${res.body.length > 120 ? res.body.substring(0, 120) : res.body}');
     }

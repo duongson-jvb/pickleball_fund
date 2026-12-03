@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -181,7 +182,9 @@ class ZaloBotService {
             .timeout(timeout);
       }
     } catch (e) {
-      throw ZaloBotException('Không kết nối được (${e.runtimeType})');
+      throw ZaloBotException(e is TimeoutException
+          ? 'Mạng chậm, Zalo chưa trả lời'
+          : 'Không kết nối được Zalo, kiểm tra mạng rồi thử lại');
     }
     final Map<String, dynamic> json;
     try {

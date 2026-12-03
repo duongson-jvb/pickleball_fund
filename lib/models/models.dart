@@ -784,6 +784,9 @@ class Session {
           .map((k, v) => MapEntry(k.toString(), _toInt(v)))
         ..removeWhere((_, v) => v <= 0);
     });
+    // Lưu buổi xoá từng chai một (không xoá cả nhóm của một người, kẻo mất chai
+    // máy khác vừa ghi), nên người hết nước có thể còn một nhóm rỗng.
+    drinks.removeWhere((_, m) => m.isEmpty);
     return Session(
       id: doc.id,
       title: (d['title'] as String?) ?? '',
